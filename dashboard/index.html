@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Radar — pre-token protocols ranked by implied launch value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true"><span></span></div>
+    <div>
+      <h1>TOKEN RADAR</h1>
+      <p>Pre-token protocols ranked by implied launch value</p>
+    </div>
+  </div>
+  <div class="top-meta" id="topMeta"></div>
+</header>
+
+<section class="kpis" id="kpis" aria-label="Snapshot summary"></section>
+
+<div class="layout">
+  <aside class="panel controls" aria-label="Filters and model">
+    <h2>Find a farm</h2>
+    <label class="field"><span>Search protocol</span>
+      <input id="q" type="search" placeholder="Name, slug, category…" autocomplete="off">
+    </label>
+    <label class="field"><span>Category</span><select id="cat"></select></label>
+    <label class="field"><span>Chain</span><select id="chain"></select></label>
+    <div class="field"><span>Farm tier</span>
+      <div class="chips" id="tierChips" role="group" aria-label="Farm tier filter"></div>
+    </div>
+    <label class="field"><span>Sort board by</span>
+      <select id="sort">
+        <option value="implied">Implied value (rank)</option>
+        <option value="tvl">TVL</option>
+        <option value="growth">7d TVL growth</option>
+        <option value="confidence">Confidence</option>
+        <option value="age">Age without a token</option>
+        <option value="value_tvl">Implied value / TVL</option>
+      </select>
+    </label>
+    <label class="check"><input id="watchOnly" type="checkbox"> Watchlist only (TVL ≥ $50M floor)</label>
+    <label class="field"><span>Minimum TVL <b id="minTvlLabel">$5M</b></span>
+      <input id="minTvl" type="range" min="5" max="500" step="5" value="5">
+    </label>
+    <button id="reset" class="ghost" type="button">Reset filters</button>
+
+    <h2 class="mt">How value is priced</h2>
+    <div class="formula" id="formula"></div>
+    <div id="calibration"></div>
+    <p class="note">Implied value is this board's claim if a token launched on
+      today's record — not a prediction that one will, and no airdrop is promised.
+      “Records no token” is DefiLlama's record, not proof.</p>
+  </aside>
+
+  <main class="panel board-panel">
+    <div class="board-head">
+      <div>
+        <h2 id="boardTitle">Launch board</h2>
+        <p id="boardSub"></p>
+      </div>
+      <div class="legend">
+        <span class="badge watch">W</span> watchlist
+        <span class="dot core"></span>Core <span class="dot standard"></span>Standard
+        <span class="dot speculative"></span>Speculative <span class="dot watcht"></span>Watch
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table id="boardTable">
+        <thead><tr>
+          <th class="num">#</th><th>Protocol</th><th class="num">Implied value</th>
+          <th class="num">Bear–bull</th><th class="num">TVL</th><th class="num">7d</th>
+          <th class="num">Age</th><th>Chains</th><th class="num">×TVL</th>
+          <th class="num">Conf.</th><th>Tier</th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p id="empty" class="empty" hidden>No protocol matches these filters. Loosen the category, chain or minimum TVL.</p>
+    </div>
+    <button id="showAll" class="ghost wide" type="button"></button>
+    <div class="live-strip" id="liveStrip"></div>
+  </main>
+</div>
+
+<div class="scrim" id="scrim" hidden></div>
+<aside class="drawer" id="drawer" aria-label="Protocol detail" hidden></aside>
+
+<footer>
+  Frozen DefiLlama snapshot · model comps-v2 · static page, no network ·
+  Farm plans assume one honest wallet; capital at risk is stated per tier.
+</footer>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
