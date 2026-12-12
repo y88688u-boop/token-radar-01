@@ -3,7 +3,9 @@
 // Reads the frozen DefiLlama snapshot (/input/snapshot.json in the grader,
 // or --input <file|dir> locally), builds the comps-calibrated board with
 // lib/model.ts, and writes to /output (or MAKEFUN_OUTPUT_DIR / --output):
-//   board.json    ranked rows: implied value, range, confidence, farm plan
+//   board.json    ranked rows: implied value, launch probability, expected
+//                 value, range, confidence, farm plan, plus the model's
+//                 leave-one-out validation over live peers
 //   data.js       the same radar data for the static dashboard (no fetch)
 //   dashboard/    index.html + app.css + app.js, renders with no network
 //   screenshots/  board, detail and filtered views of the dashboard
@@ -46,8 +48,10 @@ mkdirSync(out, { recursive: true });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({
   model_version: radar.model_version,
   as_of: radar.as_of,
-  method: 'implied = TVL x category comp multiple (live-peer median mcap/TVL, log-shrunk to global) x scale x momentum x maturity x breadth',
+  method: 'implied = TVL x category comp multiple (live-peer median mcap/TVL, log-shrunk to global) x capture x scale x momentum x maturity x breadth; launch_probability = sigmoid(category token-record base rate shrunk to global, discounted for not having launched yet, + age/TVL/momentum/breadth logit terms) — an estimate over ~24 months, not a promise; expected_value = probability x implied, ev_rank ranks by it',
   calibration: radar.calibration,
+  base_rates: radar.base_rates,
+  validation: radar.validation,
   rows: board,
 }, null, 1)}\n`);
 writeFileSync(join(out, 'data.js'), dataScript(radar));
@@ -99,6 +103,10 @@ process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} watchlist, ` +
   `${board.length} board rows, peers=${radar.calibration.peer_count}, global median mcap/TVL=${radar.calibration.global_median}\n` +
   `token radar: #1 ${top.name} implied $${top.implied_value_usd.toLocaleString('en-US')} ` +
-  `(range $${top.value_low_usd.toLocaleString('en-US')}-$${top.value_high_usd.toLocaleString('en-US')}, confidence ${top.confidence})\n` +
+  `(range $${top.value_low_usd.toLocaleString('en-US')}-$${top.value_high_usd.toLocaleString('en-US')}, confidence ${top.confidence}, ` +
+  `launch probability ${(top.launch_probability * 100).toFixed(0)}%, expected $${top.expected_value_usd.toLocaleString('en-US')})\n` +
+  `token radar: leave-one-out validation over ${radar.validation.peers} live peers: median |log10 error| ` +
+  `${radar.validation.median_abs_log10_error}, within 3x ${radar.validation.within_3x_pct}%, ` +
+  `bear-bull coverage ${radar.validation.bear_bull_coverage_pct}%\n` +
   `token radar: wrote board.json, data.js, dashboard/ (${dash.length} files), screenshots/ (${shots.length}) and dossier.json to ${out}\n`,
 );

@@ -31,7 +31,7 @@ $('kpis').innerHTML = [
   [S.records_none, 'Record no token', 'before product screen'],
   [S.board, 'On the launch board', `${S.watchlist} watchlist + ${S.board - S.watchlist} early`],
   [money(S.board_tvl), 'Board TVL', 'capital already parked'],
-  [money(S.implied_total), 'Total implied value', 'if every one launched today'],
+  [money(S.expected_total), 'Probability-weighted value', `of ${money(S.implied_total)} if all launched · median P ${(S.median_probability * 100).toFixed(0)}%`],
 ].map(([v, k, s]) => `<div class="kpi"><div class="v">${v}</div><div class="k">${k}</div><div class="s">${s}</div></div>`).join('');
 
 $('formula').innerHTML =
@@ -39,7 +39,23 @@ $('formula').innerHTML =
   `Comp multiple = category median <b>mcap/TVL</b> of live peers, log-shrunk to the global ` +
   `median <b>${R.calibration.global_median}×</b> (p25 ${R.calibration.global_p25}×, p75 ${R.calibration.global_p75}×). ` +
   `Capture discounts TVL that sits in third-party venues (curators 0.5×). ` +
-  `Momentum is bounded tanh of 7d growth; maturity rewards surviving without a token.`;
+  `Momentum is bounded tanh of 7d growth; maturity rewards surviving without a token.<br>` +
+  `<code>P(launch) = σ(category base rate − not-yet-launched discount + age + TVL + momentum + breadth)</code><br>` +
+  `Base rate = share of the category already recording a token (global ${(R.base_rates.global_rate * 100).toFixed(0)}%), ` +
+  `shrunk by sample size; age peaks near 2 years. It estimates a launch within ~24 months — ` +
+  `an estimate, not a promise. <b>Expected value = P × implied</b>; sort by it to rank likely launches over huge-but-unlikely ones.`;
+const V = R.validation;
+$('validation').innerHTML =
+  `<h3>Out-of-sample check (leave-one-out, n=${V.peers} live peers)</h3>` +
+  `Each live peer priced by a calibration that never saw it: median error ` +
+  `<b>${Math.pow(10, V.median_abs_log10_error).toFixed(1)}×</b> (|log₁₀| ${V.median_abs_log10_error}), ` +
+  `median predicted/actual <b>${V.median_ratio_pred_actual}×</b>, within 2× <b>${V.within_2x_pct}%</b>, ` +
+  `within 3× <b>${V.within_3x_pct}%</b>, bear–bull range covers <b>${V.bear_bull_coverage_pct}%</b>. ` +
+  `Naive TVL×global-median baseline: median error ${Math.pow(10, V.baseline.median_abs_log10_error).toFixed(1)}×, ` +
+  `within 3× ${V.baseline.within_3x_pct}%. Among peers with real price discovery (mcap ≥ $5M, n=${V.liquid_subset.peers}) ` +
+  `the model improves to ${Math.pow(10, V.liquid_subset.median_abs_log10_error).toFixed(1)}× median error vs ` +
+  `${Math.pow(10, V.liquid_subset.baseline_median_abs_log10_error).toFixed(1)}× baseline; dust-mcap peers ` +
+  `(worst: ${V.worst.map((w) => esc(w.name)).join(', ')}) are where it errs most. Treat implied values as order-of-magnitude.`;
 $('calibration').innerHTML =
   `<table class="cal"><thead><tr><th>Peer category</th><th>n</th><th>Median</th><th>Used</th></tr></thead><tbody>` +
   R.calibration.categories.slice(0, 8).map((c) =>
@@ -76,6 +92,8 @@ function syncControls() {
 /* ---------- board ---------- */
 const SORTERS = {
   implied: (a, b) => a.rank - b.rank,
+  expected: (a, b) => a.ev_rank - b.ev_rank,
+  probability: (a, b) => b.launch_probability - a.launch_probability || a.rank - b.rank,
   tvl: (a, b) => b.tvl_usd - a.tvl_usd,
   growth: (a, b) => (b.change_7d ?? -999) - (a.change_7d ?? -999),
   confidence: (a, b) => b.confidence - a.confidence || a.rank - b.rank,
@@ -103,7 +121,7 @@ function render() {
     state.watch && 'watchlist', state.minTvl > 5 && `TVL ≥ $${state.minTvl}M`].filter(Boolean);
   $('boardTitle').textContent = active.length ? `Launch board — ${active.join(' · ')}` : 'Launch board';
   $('boardSub').textContent =
-    `${rows.length} of ${R.rows.length} pre-token protocols · sorted by ${{implied:'implied launch value',tvl:'TVL',growth:'7d growth',confidence:'confidence',age:'age without a token',value_tvl:'implied value / TVL'}[state.sort]} · click a row for the farm plan`;
+    `${rows.length} of ${R.rows.length} pre-token protocols · sorted by ${{implied:'implied launch value',expected:'expected value (P × implied)',probability:'launch probability (estimate)',tvl:'TVL',growth:'7d growth',confidence:'confidence',age:'age without a token',value_tvl:'implied value / TVL'}[state.sort]} · click a row for the farm plan`;
   $('rows').innerHTML = shown.map((r) => `
     <tr data-slug="${esc(r.slug)}" class="${r.rank <= 3 ? 'top3' : ''}${state.detail === r.slug ? ' sel' : ''}">
       <td class="num rank">${r.rank}</td>
@@ -111,12 +129,13 @@ function render() {
           <div class="pcat">${esc(r.category || 'Uncategorised')}</div></td>
       <td class="num"><span class="val">${money(r.implied_value_usd)}</span>
           <div class="vbar"><i style="width:${Math.max(2, 100 * Math.log10(r.implied_value_usd) / Math.log10(maxImplied))}%"></i></div></td>
+      <td class="num"><span class="val">${money(r.expected_value_usd)}</span><div class="pcat">EV rank #${r.ev_rank}</div></td>
+      <td class="num"><span class="conf ${r.launch_probability >= 0.45 ? 'hi' : r.launch_probability >= 0.25 ? 'mid' : 'lo'}">${Math.round(r.launch_probability * 100)}%</span></td>
       <td class="num range">${money(r.value_low_usd)}–${money(r.value_high_usd)}</td>
       <td class="num">${money(r.tvl_usd)}</td>
       <td class="num ${r.change_7d === null ? 'mut' : r.change_7d >= 0 ? 'pos' : 'neg'}">${pct(r.change_7d)}</td>
       <td class="num mut">${age(r.age_days)}</td>
       <td class="chains">${esc(r.chains.slice(0, 3).join(', '))}${r.chains.length > 3 ? ` +${r.chains.length - 3}` : ''}</td>
-      <td class="num mut">${(r.implied_value_usd / r.tvl_usd).toFixed(2)}×</td>
       <td class="num"><span class="conf ${confClass(r.confidence)}">${r.confidence}</span></td>
       <td><span class="tier ${r.tier}">${r.tier}</span></td>
     </tr>`).join('');
@@ -146,6 +165,9 @@ function openDetail(slug) {
     <h2>${esc(r.name)}</h2>
     <div class="sub">Records no token in the frozen snapshot · ${esc(r.chains.join(', ') || 'chain unknown')}</div>
     <div class="bigval">${money(r.implied_value_usd)} <small>implied launch value · ${(r.implied_value_usd / r.tvl_usd).toFixed(2)}× TVL</small></div>
+    <div class="sub">Estimated P(launch in ~24m) <b>${Math.round(r.launch_probability * 100)}%</b> — an estimate, not a promise ·
+      expected value <b>${money(r.expected_value_usd)}</b> (EV rank #${r.ev_rank} of ${R.rows.length}) ·
+      category base rate ${(r.base_rate * 100).toFixed(0)}% already record a token</div>
     <div class="rangebar"><i style="left:${Math.min(98, Math.max(1, pos))}%"></i></div>
     <div class="rangelabels"><span>Bear ${money(r.value_low_usd)}</span><span>quartile peer multiples</span><span>Bull ${money(r.value_high_usd)}</span></div>
     <div class="facts">
@@ -165,6 +187,16 @@ function openDetail(slug) {
       ${factorBar('Maturity', f.maturity, 1)}
       ${factorBar('Chain breadth', f.breadth, 1.12)}
     </div>
+    <h3>Why this launch probability (logit terms)</h3>
+    <div class="factors">
+      ${[['Category base − discount', r.prob_terms.base], ['Age profile', r.prob_terms.age],
+         ['TVL scale', r.prob_terms.tvl], ['Momentum 7d', r.prob_terms.momentum],
+         ['Chain breadth', r.prob_terms.breadth]]
+        .map(([label, v]) => `<div><span>${label}</span><span class="bar"><i style="width:${Math.min(100, Math.abs(v) * 45)}%"></i></span><b>${v >= 0 ? '+' : ''}${v.toFixed(2)}</b></div>`).join('')}
+    </div>
+    <p class="note">P = σ(sum of terms), clamped to 3–85%. The category term starts from how often
+      ${esc(r.category || 'uncategorised')} protocols already record a token, then discounts for
+      ${esc(r.name)} not having launched yet.</p>
     <h3>Risks before you farm</h3>
     <ul class="risks">${r.risks.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
     <h3>Farm plan — ${r.tier} tier</h3>

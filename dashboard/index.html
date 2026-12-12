@@ -34,6 +34,8 @@
     <label class="field"><span>Sort board by</span>
       <select id="sort">
         <option value="implied">Implied value (rank)</option>
+        <option value="expected">Expected value (P × implied)</option>
+        <option value="probability">Launch probability (estimate)</option>
         <option value="tvl">TVL</option>
         <option value="growth">7d TVL growth</option>
         <option value="confidence">Confidence</option>
@@ -50,6 +52,7 @@
     <h2 class="mt">How value is priced</h2>
     <div class="formula" id="formula"></div>
     <div id="calibration"></div>
+    <div class="formula" id="validation"></div>
     <p class="note">Implied value is this board's claim if a token launched on
       today's record — not a prediction that one will, and no airdrop is promised.
       “Records no token” is DefiLlama's record, not proof.</p>
@@ -71,8 +74,9 @@
       <table id="boardTable">
         <thead><tr>
           <th class="num">#</th><th>Protocol</th><th class="num">Implied value</th>
+          <th class="num">Expected (P×)</th><th class="num">P(launch)</th>
           <th class="num">Bear–bull</th><th class="num">TVL</th><th class="num">7d</th>
-          <th class="num">Age</th><th>Chains</th><th class="num">×TVL</th>
+          <th class="num">Age</th><th>Chains</th>
           <th class="num">Conf.</th><th>Tier</th>
         </tr></thead>
         <tbody id="rows"></tbody>
@@ -88,7 +92,7 @@
 <aside class="drawer" id="drawer" aria-label="Protocol detail" hidden></aside>
 
 <footer>
-  Frozen DefiLlama snapshot · model comps-v2 · static page, no network ·
+  Frozen DefiLlama snapshot · model comps-v3 · static page, no network ·
   Farm plans assume one honest wallet; capital at risk is stated per tier.
 </footer>
 <script src="../data.js"></script>

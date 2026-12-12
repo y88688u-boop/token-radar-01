@@ -1,7 +1,19 @@
-// Token Radar model v2 — comps-calibrated implied launch value.
+// Token Radar model v3 — comps-calibrated implied launch value, an explicit
+// launch-probability estimate, and out-of-sample validation of the pricing.
 //
 // Idea: a pre-token protocol's launch value is estimated the way an analyst
-// would price it from listed peers, using only the frozen snapshot.
+// would price it from listed peers, using only the frozen snapshot. v3 adds:
+//   * launch_probability — a transparent logit score (category base rate of
+//     already recording a token, shrunk to the global rate and discounted
+//     because board members have not launched yet, plus age / TVL / momentum
+//     / chain-breadth terms). It is an estimate over a ~24-month horizon,
+//     never a promise; expected_value = probability x implied value, and
+//     ev_rank ranks by that probability-weighted value.
+//   * validation — leave-one-out over the live peers: each peer is priced by
+//     a calibration that never saw it, and the errors are reported next to a
+//     naive global-median baseline, so readers can judge the model honestly.
+//   * farm plans generated from category + protocol features (momentum,
+//     age, chain spread, probability) instead of one template.
 //
 //   implied = TVL x compMultiple(category) x scale x momentum x maturity x breadth
 //
@@ -80,11 +92,17 @@ function shrink(catStat: number, globalStat: number, n: number): number {
   if (n === 0 || catStat <= 0) return globalStat;
   return Math.exp((n * Math.log(catStat) + 4 * Math.log(globalStat)) / (n + 4));
 }
-export function calibrate(snapshot: Snapshot): Calibration {
-  const peers = snapshot.protocols.filter(
+/** Live-token peers whose mcap/TVL calibrates the multiples. */
+export function peersOf(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols.filter(
     (p) => (p.mcap_usd ?? 0) > 0 && p.tvl_usd >= 10_000_000 &&
       !(p.category !== null && EXCLUDED_CATEGORIES.has(p.category)),
   );
+}
+export function calibrate(snapshot: Snapshot): Calibration {
+  return calibrateFromPeers(peersOf(snapshot));
+}
+function calibrateFromPeers(peers: SnapshotProtocol[]): Calibration {
   const ratio = (p: SnapshotProtocol) => clamp(p.mcap_usd! / p.tvl_usd, 0.005, 3);
   const all = peers.map(ratio).sort((a, b) => a - b);
   const gMed = median(all), gP25 = quantile(all, 0.25), gP75 = quantile(all, 0.75);
@@ -182,6 +200,124 @@ export function riskFlags(p: SnapshotProtocol, asOf: string, compN: number): str
   return flags.slice(0, 4);
 }
 
+// ---------- launch probability (estimate, not a promise) ----------
+// Base rate: share of snapshot protocols in the category that already record
+// a token (e.g. lending protocols usually do, risk curators usually do not),
+// shrunk toward the global share by sample size. Board members are then
+// discounted in logit space because, unlike that base population, they have
+// not launched yet; the estimate reads as "launches within ~24 months".
+// Age peaks around 2 years (younger is too early, much older without a token
+// increasingly means equity-funded or never), TVL and breadth add reach, and
+// 7d momentum adds heat. Every term is reported per row so the score can be
+// audited; nothing here is a commitment by any protocol.
+export interface ProbTerms { base: number; age: number; tvl: number; momentum: number; breadth: number }
+export interface BaseRates { global_rate: number; categories: { category: string; n: number; with_token: number; rate: number }[] }
+export function baseRates(snapshot: Snapshot): BaseRates {
+  const byCat = new Map<string, { n: number; withToken: number }>();
+  let withToken = 0;
+  for (const p of snapshot.protocols) {
+    const key = p.category ?? 'Uncategorised';
+    const e = byCat.get(key) ?? { n: 0, withToken: 0 };
+    e.n += 1;
+    if (!recordsNoToken(p)) { e.withToken += 1; withToken += 1; }
+    byCat.set(key, e);
+  }
+  const global = snapshot.protocols.length ? withToken / snapshot.protocols.length : 0.5;
+  return {
+    global_rate: round4(global),
+    categories: [...byCat.entries()].map(([category, e]) => ({
+      category, n: e.n, with_token: e.withToken,
+      // Beta-style shrinkage: 12 pseudo-observations at the global rate.
+      rate: round4((e.withToken + 12 * global) / (e.n + 12)),
+    })).sort((a, b) => b.n - a.n || a.category.localeCompare(b.category)),
+  };
+}
+const logit = (p: number) => Math.log(clamp(p, 0.01, 0.99) / (1 - clamp(p, 0.01, 0.99)));
+const sigmoid = (x: number) => 1 / (1 + Math.exp(-x));
+export function launchProbability(
+  p: SnapshotProtocol, asOf: string, rates: BaseRates,
+): { probability: number; base_rate: number; terms: ProbTerms } {
+  const found = rates.categories.find((c) => c.category === (p.category ?? 'Uncategorised'));
+  const baseRate = found ? found.rate : rates.global_rate;
+  const age = ageDays(asOf, p.listed_at);
+  const terms: ProbTerms = {
+    // Category propensity, minus the not-yet-launched conditioning discount.
+    base: round4(logit(baseRate) - 1.05),
+    age: round4(age === null ? -0.25
+      : 0.55 * Math.exp(-Math.pow(Math.log(age + 30) - Math.log(700), 2) / (2 * 0.9 * 0.9)) - 0.15),
+    tvl: round4(clamp(0.35 * Math.log10(Math.max(p.tvl_usd, 1) / 50_000_000), -0.45, 0.7)),
+    momentum: round4(p.change_7d === null ? -0.08 : 0.45 * Math.tanh(p.change_7d / 20)),
+    breadth: round4(p.chains.length <= 1 ? -0.05 : Math.min(0.27, 0.09 * Math.log2(p.chains.length))),
+  };
+  const z = terms.base + terms.age + terms.tvl + terms.momentum + terms.breadth;
+  return { probability: Math.round(clamp(sigmoid(z), 0.03, 0.85) * 1000) / 1000, base_rate: baseRate, terms };
+}
+
+// ---------- out-of-sample validation (leave-one-out over live peers) ----------
+// Each live peer is priced as if it were pre-token, by a calibration fitted
+// on the other peers only — the same code path that prices the board. The
+// naive baseline prices every peer at TVL x the (leave-one-out) global
+// median multiple with no category or factor adjustments, so the gain from
+// the full model is visible rather than asserted.
+export interface Validation {
+  method: string; peers: number;
+  median_abs_log10_error: number; median_ratio_pred_actual: number;
+  within_2x_pct: number; within_3x_pct: number; bear_bull_coverage_pct: number;
+  mean_log10_bias: number;
+  baseline: { median_abs_log10_error: number; within_2x_pct: number; within_3x_pct: number };
+  /** Same LOO predictions, restricted to peers with real price discovery
+   *  (mcap >= $5M); dust-mcap peers are where the model errs most. */
+  liquid_subset: { peers: number; median_abs_log10_error: number; within_2x_pct: number; within_3x_pct: number; bear_bull_coverage_pct: number; baseline_median_abs_log10_error: number };
+  worst: { name: string; category: string | null; actual_usd: number; predicted_usd: number; ratio: number }[];
+}
+export function validateModel(snapshot: Snapshot): Validation {
+  const peers = peersOf(snapshot);
+  const rows = peers.map((p, i) => {
+    const cal = calibrateFromPeers(peers.filter((_, j) => j !== i));
+    const comp = compFor(cal, p.category);
+    const f = factorsFor(p, snapshot.as_of, comp);
+    const predicted = valueWith(p, f, comp.multiple);
+    const low = valueWith(p, f, comp.bear), high = valueWith(p, f, comp.bull);
+    const baseline = Math.max(1, Math.round(p.tvl_usd * clamp(cal.global_median, 0.03, 1.2)));
+    return { p, predicted, low, high, baseline, actual: p.mcap_usd! };
+  });
+  const pct = (hits: number) => Math.round((1000 * hits) / Math.max(1, rows.length)) / 10;
+  const logErr = (pred: number, actual: number) => Math.log10(pred / actual);
+  const absMedian = (vals: number[]) => round4(median(vals.map(Math.abs)));
+  return {
+    method: 'leave-one-out over live peers: each peer priced by a calibration fitted without it, same formula as the board; baseline = TVL x leave-one-out global median multiple only',
+    peers: rows.length,
+    median_abs_log10_error: absMedian(rows.map((r) => logErr(r.predicted, r.actual))),
+    median_ratio_pred_actual: round4(median(rows.map((r) => r.predicted / r.actual))),
+    within_2x_pct: pct(rows.filter((r) => Math.abs(logErr(r.predicted, r.actual)) <= Math.log10(2)).length),
+    within_3x_pct: pct(rows.filter((r) => Math.abs(logErr(r.predicted, r.actual)) <= Math.log10(3)).length),
+    bear_bull_coverage_pct: pct(rows.filter((r) => r.actual >= r.low && r.actual <= r.high).length),
+    mean_log10_bias: round4(rows.reduce((a, r) => a + logErr(r.predicted, r.actual), 0) / Math.max(1, rows.length)),
+    baseline: {
+      median_abs_log10_error: absMedian(rows.map((r) => logErr(r.baseline, r.actual))),
+      within_2x_pct: pct(rows.filter((r) => Math.abs(logErr(r.baseline, r.actual)) <= Math.log10(2)).length),
+      within_3x_pct: pct(rows.filter((r) => Math.abs(logErr(r.baseline, r.actual)) <= Math.log10(3)).length),
+    },
+    liquid_subset: (() => {
+      const sub = rows.filter((r) => r.actual >= 5_000_000);
+      const subPct = (hits: number) => Math.round((1000 * hits) / Math.max(1, sub.length)) / 10;
+      return {
+        peers: sub.length,
+        median_abs_log10_error: absMedian(sub.map((r) => logErr(r.predicted, r.actual))),
+        within_2x_pct: subPct(sub.filter((r) => Math.abs(logErr(r.predicted, r.actual)) <= Math.log10(2)).length),
+        within_3x_pct: subPct(sub.filter((r) => Math.abs(logErr(r.predicted, r.actual)) <= Math.log10(3)).length),
+        bear_bull_coverage_pct: subPct(sub.filter((r) => r.actual >= r.low && r.actual <= r.high).length),
+        baseline_median_abs_log10_error: absMedian(sub.map((r) => logErr(r.baseline, r.actual))),
+      };
+    })(),
+    worst: [...rows].sort((a, b) => Math.abs(logErr(b.predicted, b.actual)) - Math.abs(logErr(a.predicted, a.actual)))
+      .slice(0, 3).map((r) => ({
+        name: r.p.name, category: r.p.category, actual_usd: r.actual,
+        predicted_usd: r.predicted, ratio: round4(r.predicted / r.actual),
+      })),
+  };
+}
+
 export type Tier = 'Core' | 'Standard' | 'Speculative' | 'Watch';
 export function tierFor(implied: number, confidence: number): Tier {
   if (implied >= 75_000_000 && confidence >= 55) return 'Core';
@@ -225,17 +361,99 @@ function coreAction(p: SnapshotProtocol, capital: number, chain: string): string
     return `Move $${capital} onto ${chain} through the official route and use two native ${n} apps with it, keeping a balance in the wallet between sessions.`;
   return `Deposit $${capital} of USDC into ${n} on ${chain} through its official app and keep the position open in the same wallet.`;
 }
-export function farmSteps(p: SnapshotProtocol, tier: Tier, confidence: number): string[] {
+/** Deterministic per-protocol variant pick, so plans differ but reproduce. */
+function variant(slug: string, options: string[]): string {
+  let h = 0;
+  for (const ch of slug) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return options[h % options.length]!;
+}
+/** What to check first, by category — the diligence that actually differs. */
+function diligence(p: SnapshotProtocol): string {
+  const cat = (p.category ?? '').toLowerCase();
+  if (cat.includes('curator') || cat.includes('allocator'))
+    return `read which vaults ${p.name} curates, their collateral and liquidation settings, and who can change them`;
+  if (cat.includes('lend') || cat.includes('collateral'))
+    return `read ${p.name}'s reserve list, collateral factors and bad-debt history market by market`;
+  if (cat.includes('cdp') || cat.includes('stable'))
+    return `check ${p.name}'s collateral mix, peg history and redemption route before holding its stable asset`;
+  if (cat.includes('dex'))
+    return `check ${p.name}'s deepest pools, fee tiers and whether LPs or the protocol keep the fees`;
+  if (cat.includes('derivative') || cat.includes('perpetual') || cat.includes('basis'))
+    return `check ${p.name}'s insurance fund, funding design and liquidation engine before posting margin`;
+  if (cat.includes('rwa'))
+    return `check the issuer, custody, redemption terms and any KYC or eligibility gate behind ${p.name}`;
+  if (cat.includes('prediction'))
+    return `check how ${p.name} resolves markets and who can dispute an outcome`;
+  if (cat.includes('restak') || cat.includes('staking'))
+    return `check ${p.name}'s operators, slashing conditions and unbonding period`;
+  if (cat.includes('yield') || cat.includes('farm') || cat.includes('liquidity'))
+    return `trace where ${p.name}'s yield actually comes from, strategy contract by strategy contract`;
+  if (cat.includes('chain') || cat.includes('payments'))
+    return `confirm ${p.name}'s official bridge and sequencer/validator setup before moving funds on`;
+  return `read ${p.name}'s docs and audits, and confirm the contracts the app points at`;
+}
+/** Genuine recurring actions, by category — rotated weekly, never wash volume. */
+function weeklyActions(p: SnapshotProtocol): string[] {
+  const cat = (p.category ?? '').toLowerCase();
+  if (cat.includes('curator') || cat.includes('allocator'))
+    return ['compare your vault\'s allocation against the curator\'s other vaults and move only if risk changed', 'claim or compound real vault yield', 'read the curator\'s latest risk update and note any collateral change'];
+  if (cat.includes('lend') || cat.includes('collateral'))
+    return ['repay part of the borrow and re-borrow at a safer ratio', 'supply a small top-up or claim real interest', 'check utilisation and rates; leave any market above 90% utilisation'];
+  if (cat.includes('cdp') || cat.includes('stable'))
+    return ['check the peg and collateral ratio, and top up collateral if it drifted', 'use the stable asset in one real payment or pool', 'claim savings-module yield if you use it'];
+  if (cat.includes('dex'))
+    return ['make one real swap you actually need', 'rebalance the LP range if price left it', 'claim accrued LP fees'];
+  if (cat.includes('derivative') || cat.includes('perpetual') || cat.includes('basis'))
+    return ['rebalance the hedge so it stays delta-neutral', 'check funding paid/received and close if it turns against you', 'withdraw a slice of margin to prove the exit works'];
+  if (cat.includes('prediction'))
+    return ['open one small position in a market you follow', 'check resolutions on positions you hold', 'withdraw winnings rather than letting them idle'];
+  if (cat.includes('rwa'))
+    return ['verify the asset\'s NAV or attestation update', 'claim distributed yield', 're-read redemption windows so an exit is never a surprise'];
+  if (cat.includes('restak') || cat.includes('staking'))
+    return ['claim staking rewards', 'check your operator\'s performance and slashing news', 'compound a slice of rewards if the lock-up still suits you'];
+  return ['make one genuine deposit top-up or withdrawal', 'claim any real yield the position earned', 'use a second feature of the app (not just the deposit page)'];
+}
+function exitTrigger(p: SnapshotProtocol): string {
+  const cat = (p.category ?? '').toLowerCase();
+  if (cat.includes('cdp') || cat.includes('stable')) return 'the peg trades below $0.98 for a day';
+  if (cat.includes('curator') || cat.includes('allocator')) return 'your vault adds collateral you would not hold directly, or its APY collapses while risk rises';
+  if (cat.includes('lend') || cat.includes('collateral')) return 'utilisation pins at 100% or bad debt is reported in your market';
+  if (cat.includes('derivative') || cat.includes('perpetual')) return 'the insurance fund is drawn down or funding turns persistently against the hedge';
+  if (cat.includes('rwa')) return 'redemptions pause, attestations lapse, or eligibility rules change against you';
+  if (cat.includes('restak') || cat.includes('staking')) return 'a slashing event hits your operator or withdrawals queue beyond the stated unbonding';
+  return 'TVL falls 30% from your entry or an exploit is credibly reported';
+}
+export function farmSteps(
+  p: SnapshotProtocol, tier: Tier, confidence: number, probability: number, asOf: string,
+): string[] {
   const chain = p.chains[0] ?? 'its main chain';
   const capital = TIER_CAPITAL[tier];
   const weeks = tier === 'Core' ? 12 : tier === 'Standard' ? 10 : 8;
+  const age = ageDays(asOf, p.listed_at);
+  const probPct = Math.round(probability * 100);
+  const cadence = probability >= 0.45 ? `one genuine action a week for ${weeks} weeks`
+    : probability >= 0.25 ? `one genuine action every two weeks for ${weeks} weeks`
+    : `a monthly check-in and one genuine action a month for ${weeks} weeks — the estimated launch odds do not justify weekly gas`;
+  const tranche = p.change_7d !== null && p.change_7d >= 25
+    ? `TVL just spiked ${p.change_7d.toFixed(0)}% in 7d, so split it: half now, half in two weeks if TVL holds`
+    : p.change_7d !== null && p.change_7d <= -15
+      ? `TVL fell ${Math.abs(p.change_7d).toFixed(0)}% in 7d, so stage it: one third now, the rest only after two stable weeks`
+      : age !== null && age < 180
+        ? `it is under 6 months old, so start with half ($${capital / 2}) and add the rest after a clean first month`
+        : `enter in one position and leave it alone between check-ins`;
+  const secondChain = p.chains.length >= 3
+    ? ` It also runs on ${p.chains[1]} and ${p.chains[2]}: keep a small balance on ${p.chains[1]} and do one genuine action there in month two, so the wallet is not single-chain.`
+    : p.chains.length === 2
+      ? ` It also runs on ${p.chains[1]}: keep a little gas there for one genuine cross-chain action in month two.`
+      : '';
+  const actions = weeklyActions(p);
   const steps = [
-    `Verify first: open ${p.name}'s official site from its own socials, confirm whether a points or rewards program actually exists, and remember the snapshot only says it records no token — no airdrop is promised. Cost: $0. Time: 15 minutes.`,
-    `Use one dedicated wallet for this farm (no multi-accounting), fund it on ${chain}, and keep the seed phrase offline. Cost: ${gasBudget(chain)}. Time: 10 minutes.`,
-    `${coreAction(p, capital, chain)} Cost: $${capital} of capital at risk plus gas. Time: 20 minutes to set up.`,
-    `Stay active for ${weeks} weeks: one genuine action a week (deposit top-up, swap, borrow/repay, vote or claim of real yield), varying the amount slightly. Cost: about $1-3 of gas a week. Time: 10 minutes a week.`,
-    `Manage the downside (confidence ${confidence}/100): cap this at money you can lose, test a small withdrawal in week 2, and exit if TVL falls 30% from entry, a peg breaks, or an exploit is credibly reported. Cost: one withdrawal fee. Time: 10 minutes.`,
-    `Keep a farm log (wallet, dates, amounts, tx hashes) and, if a token ever launches, claim only from links the protocol itself publishes — never pay a claim fee or sign blind approvals. Cost: $0. Time: 5 minutes a week.`,
+    `Verify first: open ${p.name}'s official site from its own socials, ${diligence(p)}, and confirm whether a points or rewards program actually exists. This board estimates a ~${probPct}% chance it launches a token within about 24 months — an estimate from snapshot data, not a promise, and the snapshot only says it records no token. Cost: $0. Time: 20 minutes.`,
+    `Use one dedicated wallet for this farm (no multi-accounting), fund it on ${chain}, and keep the seed phrase offline.${secondChain} Cost: ${gasBudget(chain)}. Time: 10 minutes.`,
+    `${coreAction(p, capital, chain)} Entry: ${tranche}. Cost: $${capital} of capital at risk plus gas. Time: 20 minutes to set up.`,
+    `Stay genuinely active: ${cadence}, rotating real use — ${actions[0]}; ${actions[1]}; ${actions[2]}. Vary amounts slightly and never wash-trade for volume. Cost: about $1-3 of gas per action on ${chain}. Time: 10 minutes per action.`,
+    `Manage the downside (confidence ${confidence}/100, ${tier} tier cap $${capital}): size it as money you can lose, test a small withdrawal in week 2, and exit if ${exitTrigger(p)}. ${variant(p.slug, ['Set a calendar reminder for the week-2 withdrawal test now.', 'Write the exit trigger in your farm log before depositing, not after.', 'Screenshot the position and terms on day one for later comparison.'])} Cost: one withdrawal fee. Time: 10 minutes.`,
+    `Keep a farm log (wallet, dates, amounts, tx hashes) and follow ${p.name}'s own governance/forum if it has one — informed users are the ones snapshots reward. If a token ever launches, claim only from links the protocol itself publishes; never pay a claim fee or sign blind approvals. Cost: $0. Time: 5 minutes a week.`,
   ];
   return steps.map((s) => (s.length > 600 ? `${s.slice(0, 596)}...` : s));
 }
@@ -245,18 +463,24 @@ export interface BoardRow {
   rank: number; slug: string; name: string; category: string | null; chains: string[];
   tvl_usd: number; change_7d: number | null; listed_at: string | null; age_days: number | null;
   watchlist: boolean; implied_value_usd: number; value_low_usd: number; value_high_usd: number;
+  launch_probability: number; base_rate: number; prob_terms: ProbTerms;
+  expected_value_usd: number; ev_rank: number;
   confidence: number; tier: Tier; comp_n: number; factors: Factors; risks: string[];
   farm_steps: string[];
 }
 export interface RadarData {
   as_of: string; floor_usd: number; model_version: string;
-  stats: { protocols: number; records_token: number; records_none: number; screened: number; watchlist: number; board: number; board_tvl: number; implied_total: number };
+  stats: { protocols: number; records_token: number; records_none: number; screened: number; watchlist: number; board: number; board_tvl: number; implied_total: number; expected_total: number; median_probability: number };
   calibration: Calibration;
+  base_rates: BaseRates;
+  validation: Validation;
   live_top: { name: string; category: string | null; tvl_usd: number; mcap_usd: number }[];
   rows: BoardRow[];
 }
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const cal = calibrate(snapshot);
+  const rates = baseRates(snapshot);
+  const validation = validateModel(snapshot);
   const watch = new Set(snapshot.watchlist);
   const eligible = snapshot.protocols.filter(passesProductScreen);
   // Watchlist is the floor: include every watchlist protocol even if a future
@@ -269,8 +493,15 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const implied = valueWith(p, f, comp.multiple);
     const confidence = confidenceFor(p, snapshot.as_of, comp.n);
     const tier = tierFor(implied, confidence);
-    return { p, comp, f, implied, confidence, tier };
+    const prob = launchProbability(p, snapshot.as_of, rates);
+    const expected = Math.max(1, Math.round(implied * prob.probability));
+    return { p, comp, f, implied, confidence, tier, prob, expected };
   }).sort((a, b) => b.implied - a.implied || b.p.tvl_usd - a.p.tvl_usd || a.p.slug.localeCompare(b.p.slug));
+  // Probability-weighted ranking, kept beside (not instead of) the implied
+  // ranking: a huge-but-unlikely launch should not outrank a likely one here.
+  const evRank = new Map([...scored]
+    .sort((a, b) => b.expected - a.expected || b.implied - a.implied || a.p.slug.localeCompare(b.p.slug))
+    .map((s, i) => [s.p.slug, i + 1]));
   const board: BoardRow[] = scored.map((s, i) => ({
     rank: i + 1, slug: s.p.slug, name: s.p.name, category: s.p.category, chains: s.p.chains,
     tvl_usd: s.p.tvl_usd, change_7d: s.p.change_7d, listed_at: s.p.listed_at,
@@ -278,21 +509,27 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     implied_value_usd: s.implied,
     value_low_usd: valueWith(s.p, s.f, s.comp.bear),
     value_high_usd: valueWith(s.p, s.f, s.comp.bull),
+    launch_probability: s.prob.probability, base_rate: s.prob.base_rate, prob_terms: s.prob.terms,
+    expected_value_usd: s.expected, ev_rank: evRank.get(s.p.slug)!,
     confidence: s.confidence, tier: s.tier, comp_n: s.comp.n, factors: s.f,
     risks: riskFlags(s.p, snapshot.as_of, s.comp.n),
-    farm_steps: farmSteps(s.p, s.tier, s.confidence),
+    farm_steps: farmSteps(s.p, s.tier, s.confidence, s.prob.probability, snapshot.as_of),
   }));
   const live = snapshot.protocols.filter((p) => !recordsNoToken(p));
   const radar: RadarData = {
-    as_of: snapshot.as_of, floor_usd: snapshot.floor_usd, model_version: 'comps-v2',
+    as_of: snapshot.as_of, floor_usd: snapshot.floor_usd, model_version: 'comps-v3',
     stats: {
       protocols: snapshot.protocols.length, records_token: live.length,
       records_none: snapshot.protocols.length - live.length,
       screened: eligible.length, watchlist: snapshot.watchlist.length, board: board.length,
       board_tvl: board.reduce((a, r) => a + r.tvl_usd, 0),
       implied_total: board.reduce((a, r) => a + r.implied_value_usd, 0),
+      expected_total: board.reduce((a, r) => a + r.expected_value_usd, 0),
+      median_probability: Math.round(median(board.map((r) => r.launch_probability)) * 1000) / 1000,
     },
     calibration: cal,
+    base_rates: rates,
+    validation,
     live_top: live.filter((p) => (p.mcap_usd ?? 0) > 0)
       .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0)).slice(0, 8)
       .map((p) => ({ name: p.name, category: p.category, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd! })),
@@ -333,6 +570,9 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     for (const s of r.farm_steps) if (s.trim().length < 20 || s.trim().length > 600) return `${r.slug}: farm step length ${s.length}`;
     if ([r.implied_value_usd, r.value_low_usd, r.value_high_usd, r.confidence].some((n) => !Number.isFinite(n)))
       return `${r.slug}: non-finite number`;
+    if (!(r.launch_probability > 0 && r.launch_probability < 1)) return `${r.slug}: bad launch probability`;
+    if (!Number.isSafeInteger(r.expected_value_usd) || r.expected_value_usd <= 0) return `${r.slug}: bad expected value`;
+    if (r.ev_rank < 1 || r.ev_rank > board.length) return `${r.slug}: bad ev_rank`;
   }
   const missing = snapshot.watchlist.filter((s) => !slugs.has(s));
   if (missing.length) return `missing watchlist: ${missing.join(', ')}`;
