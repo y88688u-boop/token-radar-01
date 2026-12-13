@@ -48,8 +48,9 @@ mkdirSync(out, { recursive: true });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({
   model_version: radar.model_version,
   as_of: radar.as_of,
-  method: 'implied = TVL x category comp multiple (live-peer median mcap/TVL, log-shrunk to global) x capture x scale x momentum x maturity x breadth; launch_probability = sigmoid(category token-record base rate shrunk to global, discounted for not having launched yet, + age/TVL/momentum/breadth logit terms) — an estimate over ~24 months, not a promise; expected_value = probability x implied, ev_rank ranks by it',
+  method: 'implied = geometric ensemble of two peer-fitted models: comps (TVL x category median mcap/TVL, log-shrunk to global, x capture x scale x momentum x maturity x breadth) at weight 0.4 and log-log regression (anchor x (TVL/$100M)^beta x shrunk category factor x capture/momentum/age adjustments) at weight 0.6; bear/bull = implied x quartiles of the ensemble leave-one-out residuals; launch_probability = sigmoid(category token-record base rate shrunk to global, discounted for not having launched yet, + age/TVL/momentum/breadth logit terms) — an estimate over ~24 months, not a promise; expected_value = probability x implied, ev_rank ranks by it',
   calibration: radar.calibration,
+  regression: radar.regression,
   base_rates: radar.base_rates,
   validation: radar.validation,
   rows: board,

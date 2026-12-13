@@ -159,6 +159,63 @@ export function factorsFor(p: SnapshotProtocol, asOf: string, comp: CategoryComp
 const valueWith = (p: SnapshotProtocol, f: Factors, multiple: number) =>
   Math.max(1, Math.round(p.tvl_usd * multiple * f.capture * f.scale * f.momentum * f.maturity * f.breadth));
 
+// ---------- second model: log-log regression on the same peers (v4) ----------
+// The comps model assumes value scales linearly with TVL at a category
+// multiple. The live peers say otherwise: log10(mcap) on log10(TVL) fits a
+// slope well under 1 (big TVL is worth less per dollar), so a second model
+// regresses log mcap on log TVL with a shrunk category offset, after removing
+// the same capture / momentum / age adjustments the comps model applies.
+// The board value is the geometric ensemble of the two models; the weight
+// below was chosen on leave-one-out error, not on the board it produces
+// (see validateModel: ensemble vs comps-only vs naive baseline).
+export const REGRESSION_WEIGHT = 0.6;
+export interface Regression {
+  anchor_usd: number; beta: number;
+  category_factor: Record<string, number>;
+}
+const MOMENTUM_LOG = 0.10; // log10 value per unit tanh(change_7d / 25)
+const AGE_LOG = 0.20;      // log10 value across the maturity curve
+function logAdjustments(p: SnapshotProtocol, asOf: string): number {
+  const age = ageDays(asOf, p.listed_at);
+  let adj = Math.log10(CAPTURE[p.category ?? ''] ?? 1);
+  if (p.change_7d !== null) adj += MOMENTUM_LOG * Math.tanh(p.change_7d / 25);
+  if (age !== null) adj += AGE_LOG * ((1 - Math.exp(-age / 540)) - 0.7);
+  return adj;
+}
+export function fitRegression(peers: SnapshotProtocol[], asOf: string): Regression {
+  const xs = peers.map((p) => Math.log10(Math.max(p.tvl_usd, 1) / 100_000_000));
+  const ys = peers.map((p) => Math.log10(Math.max(p.mcap_usd ?? 1, 1)) - logAdjustments(p, asOf));
+  const mx = xs.reduce((a, x) => a + x, 0) / xs.length;
+  const my = ys.reduce((a, y) => a + y, 0) / ys.length;
+  const beta = xs.reduce((a, x, i) => a + (x - mx) * (ys[i]! - my), 0) /
+    Math.max(1e-9, xs.reduce((a, x) => a + (x - mx) ** 2, 0));
+  const intercept = my - beta * mx;
+  // Category offset = mean residual, shrunk with 8 pseudo-observations at 0,
+  // so a category with one peer cannot swing the board.
+  const residuals = new Map<string, number[]>();
+  peers.forEach((p, i) => {
+    const key = p.category ?? 'Uncategorised';
+    residuals.set(key, [...(residuals.get(key) ?? []), ys[i]! - (intercept + beta * xs[i]!)]);
+  });
+  const category_factor: Record<string, number> = {};
+  for (const [key, v] of [...residuals.entries()].sort((a, b) => a[0].localeCompare(b[0])))
+    category_factor[key] = round4(10 ** (v.reduce((a, x) => a + x, 0) / (v.length + 8)));
+  return { anchor_usd: Math.round(10 ** intercept), beta: round4(beta), category_factor };
+}
+export function regressionValue(
+  p: SnapshotProtocol, asOf: string, reg: Regression,
+): { value: number; category_factor: number } {
+  const category_factor = reg.category_factor[p.category ?? 'Uncategorised'] ?? 1;
+  const logValue = Math.log10(reg.anchor_usd) +
+    reg.beta * Math.log10(Math.max(p.tvl_usd, 1) / 100_000_000) +
+    Math.log10(category_factor) + logAdjustments(p, asOf);
+  return { value: Math.max(1, Math.round(10 ** logValue)), category_factor };
+}
+/** Geometric ensemble: comps (1-w) and regression (w) in log space. */
+export const ensembleValue = (comps: number, regression: number) =>
+  Math.max(1, Math.round(10 ** ((1 - REGRESSION_WEIGHT) * Math.log10(comps) +
+    REGRESSION_WEIGHT * Math.log10(regression))));
+
 export function confidenceFor(p: SnapshotProtocol, asOf: string, compN: number): number {
   const age = ageDays(asOf, p.listed_at);
   let s = 45;
@@ -264,7 +321,12 @@ export interface Validation {
   median_abs_log10_error: number; median_ratio_pred_actual: number;
   within_2x_pct: number; within_3x_pct: number; bear_bull_coverage_pct: number;
   mean_log10_bias: number;
+  /** Bear/bull multipliers: quartiles of the ensemble's own LOO log residuals,
+   *  so the range the board shows is the range the model actually achieved. */
+  residual_q25_factor: number; residual_q75_factor: number;
   baseline: { median_abs_log10_error: number; within_2x_pct: number; within_3x_pct: number };
+  /** The v3 comps-only model on the same leave-one-out peers, for comparison. */
+  comps_only: { median_abs_log10_error: number; within_2x_pct: number; within_3x_pct: number; liquid_median_abs_log10_error: number };
   /** Same LOO predictions, restricted to peers with real price discovery
    *  (mcap >= $5M); dust-mcap peers are where the model errs most. */
   liquid_subset: { peers: number; median_abs_log10_error: number; within_2x_pct: number; within_3x_pct: number; bear_bull_coverage_pct: number; baseline_median_abs_log10_error: number };
@@ -273,26 +335,44 @@ export interface Validation {
 export function validateModel(snapshot: Snapshot): Validation {
   const peers = peersOf(snapshot);
   const rows = peers.map((p, i) => {
-    const cal = calibrateFromPeers(peers.filter((_, j) => j !== i));
+    const train = peers.filter((_, j) => j !== i);
+    const cal = calibrateFromPeers(train);
     const comp = compFor(cal, p.category);
     const f = factorsFor(p, snapshot.as_of, comp);
-    const predicted = valueWith(p, f, comp.multiple);
-    const low = valueWith(p, f, comp.bear), high = valueWith(p, f, comp.bull);
+    const comps = valueWith(p, f, comp.multiple);
+    const regression = regressionValue(p, snapshot.as_of, fitRegression(train, snapshot.as_of)).value;
+    const predicted = ensembleValue(comps, regression);
     const baseline = Math.max(1, Math.round(p.tvl_usd * clamp(cal.global_median, 0.03, 1.2)));
-    return { p, predicted, low, high, baseline, actual: p.mcap_usd! };
+    return { p, predicted, comps, baseline, actual: p.mcap_usd! };
   });
+  // Bear/bull from the ensemble's own LOO residual quartiles (in-sample
+  // quartile of out-of-sample residuals; coverage below is then ~50% by
+  // construction and is reported, not hidden).
+  const residuals = rows.map((r) => Math.log10(r.predicted / r.actual)).sort((a, b) => a - b);
+  const q25 = quantile(residuals, 0.25), q75 = quantile(residuals, 0.75);
+  const withRange = rows.map((r) => ({
+    ...r, low: r.predicted * 10 ** q25, high: r.predicted * 10 ** q75,
+  }));
   const pct = (hits: number) => Math.round((1000 * hits) / Math.max(1, rows.length)) / 10;
   const logErr = (pred: number, actual: number) => Math.log10(pred / actual);
   const absMedian = (vals: number[]) => round4(median(vals.map(Math.abs)));
   return {
-    method: 'leave-one-out over live peers: each peer priced by a calibration fitted without it, same formula as the board; baseline = TVL x leave-one-out global median multiple only',
+    method: 'leave-one-out over live peers: each peer priced by both models fitted without it, same ensemble as the board; comps_only = the category-multiple model alone; baseline = TVL x leave-one-out global median multiple only',
     peers: rows.length,
     median_abs_log10_error: absMedian(rows.map((r) => logErr(r.predicted, r.actual))),
     median_ratio_pred_actual: round4(median(rows.map((r) => r.predicted / r.actual))),
     within_2x_pct: pct(rows.filter((r) => Math.abs(logErr(r.predicted, r.actual)) <= Math.log10(2)).length),
     within_3x_pct: pct(rows.filter((r) => Math.abs(logErr(r.predicted, r.actual)) <= Math.log10(3)).length),
-    bear_bull_coverage_pct: pct(rows.filter((r) => r.actual >= r.low && r.actual <= r.high).length),
+    bear_bull_coverage_pct: pct(withRange.filter((r) => r.actual >= r.low && r.actual <= r.high).length),
     mean_log10_bias: round4(rows.reduce((a, r) => a + logErr(r.predicted, r.actual), 0) / Math.max(1, rows.length)),
+    residual_q25_factor: round4(10 ** q25), residual_q75_factor: round4(10 ** q75),
+    comps_only: {
+      median_abs_log10_error: absMedian(rows.map((r) => logErr(r.comps, r.actual))),
+      within_2x_pct: pct(rows.filter((r) => Math.abs(logErr(r.comps, r.actual)) <= Math.log10(2)).length),
+      within_3x_pct: pct(rows.filter((r) => Math.abs(logErr(r.comps, r.actual)) <= Math.log10(3)).length),
+      liquid_median_abs_log10_error: absMedian(
+        rows.filter((r) => r.actual >= 5_000_000).map((r) => logErr(r.comps, r.actual))),
+    },
     baseline: {
       median_abs_log10_error: absMedian(rows.map((r) => logErr(r.baseline, r.actual))),
       within_2x_pct: pct(rows.filter((r) => Math.abs(logErr(r.baseline, r.actual)) <= Math.log10(2)).length),
@@ -306,7 +386,7 @@ export function validateModel(snapshot: Snapshot): Validation {
         median_abs_log10_error: absMedian(sub.map((r) => logErr(r.predicted, r.actual))),
         within_2x_pct: subPct(sub.filter((r) => Math.abs(logErr(r.predicted, r.actual)) <= Math.log10(2)).length),
         within_3x_pct: subPct(sub.filter((r) => Math.abs(logErr(r.predicted, r.actual)) <= Math.log10(3)).length),
-        bear_bull_coverage_pct: subPct(sub.filter((r) => r.actual >= r.low && r.actual <= r.high).length),
+        bear_bull_coverage_pct: subPct(withRange.filter((r) => r.actual >= 5_000_000 && r.actual >= r.low && r.actual <= r.high).length),
         baseline_median_abs_log10_error: absMedian(sub.map((r) => logErr(r.baseline, r.actual))),
       };
     })(),
@@ -320,9 +400,11 @@ export function validateModel(snapshot: Snapshot): Validation {
 
 export type Tier = 'Core' | 'Standard' | 'Speculative' | 'Watch';
 export function tierFor(implied: number, confidence: number): Tier {
-  if (implied >= 75_000_000 && confidence >= 55) return 'Core';
-  if (implied >= 20_000_000) return 'Standard';
-  if (implied >= 5_000_000) return 'Speculative';
+  // Thresholds recalibrated for the ensemble's compressed value scale
+  // (the regression slope pulls the largest TVLs down toward peer mcaps).
+  if (implied >= 45_000_000 && confidence >= 55) return 'Core';
+  if (implied >= 12_000_000) return 'Standard';
+  if (implied >= 3_500_000) return 'Speculative';
   return 'Watch';
 }
 const TIER_CAPITAL: Record<Tier, number> = { Core: 500, Standard: 250, Speculative: 100, Watch: 25 };
@@ -463,15 +545,18 @@ export interface BoardRow {
   rank: number; slug: string; name: string; category: string | null; chains: string[];
   tvl_usd: number; change_7d: number | null; listed_at: string | null; age_days: number | null;
   watchlist: boolean; implied_value_usd: number; value_low_usd: number; value_high_usd: number;
+  comps_value_usd: number; regression_value_usd: number; regression_category_factor: number;
   launch_probability: number; base_rate: number; prob_terms: ProbTerms;
   expected_value_usd: number; ev_rank: number;
   confidence: number; tier: Tier; comp_n: number; factors: Factors; risks: string[];
+  farm_capital_usd: number; farm_weeks: number;
   farm_steps: string[];
 }
 export interface RadarData {
   as_of: string; floor_usd: number; model_version: string;
   stats: { protocols: number; records_token: number; records_none: number; screened: number; watchlist: number; board: number; board_tvl: number; implied_total: number; expected_total: number; median_probability: number };
   calibration: Calibration;
+  regression: Regression & { weight: number };
   base_rates: BaseRates;
   validation: Validation;
   live_top: { name: string; category: string | null; tvl_usd: number; mcap_usd: number }[];
@@ -479,6 +564,7 @@ export interface RadarData {
 }
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const cal = calibrate(snapshot);
+  const regression = fitRegression(peersOf(snapshot), snapshot.as_of);
   const rates = baseRates(snapshot);
   const validation = validateModel(snapshot);
   const watch = new Set(snapshot.watchlist);
@@ -490,12 +576,14 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const scored = [...chosen.values()].map((p) => {
     const comp = compFor(cal, p.category);
     const f = factorsFor(p, snapshot.as_of, comp);
-    const implied = valueWith(p, f, comp.multiple);
+    const comps = valueWith(p, f, comp.multiple);
+    const reg = regressionValue(p, snapshot.as_of, regression);
+    const implied = ensembleValue(comps, reg.value);
     const confidence = confidenceFor(p, snapshot.as_of, comp.n);
     const tier = tierFor(implied, confidence);
     const prob = launchProbability(p, snapshot.as_of, rates);
     const expected = Math.max(1, Math.round(implied * prob.probability));
-    return { p, comp, f, implied, confidence, tier, prob, expected };
+    return { p, comp, f, comps, reg, implied, confidence, tier, prob, expected };
   }).sort((a, b) => b.implied - a.implied || b.p.tvl_usd - a.p.tvl_usd || a.p.slug.localeCompare(b.p.slug));
   // Probability-weighted ranking, kept beside (not instead of) the implied
   // ranking: a huge-but-unlikely launch should not outrank a likely one here.
@@ -507,17 +595,22 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     tvl_usd: s.p.tvl_usd, change_7d: s.p.change_7d, listed_at: s.p.listed_at,
     age_days: ageDays(snapshot.as_of, s.p.listed_at), watchlist: watch.has(s.p.slug),
     implied_value_usd: s.implied,
-    value_low_usd: valueWith(s.p, s.f, s.comp.bear),
-    value_high_usd: valueWith(s.p, s.f, s.comp.bull),
+    // Bear/bull = ensemble x its own LOO residual quartiles (see validation).
+    value_low_usd: Math.max(1, Math.round(s.implied * validation.residual_q25_factor)),
+    value_high_usd: Math.max(1, Math.round(s.implied * validation.residual_q75_factor)),
+    comps_value_usd: s.comps, regression_value_usd: s.reg.value,
+    regression_category_factor: s.reg.category_factor,
     launch_probability: s.prob.probability, base_rate: s.prob.base_rate, prob_terms: s.prob.terms,
     expected_value_usd: s.expected, ev_rank: evRank.get(s.p.slug)!,
     confidence: s.confidence, tier: s.tier, comp_n: s.comp.n, factors: s.f,
     risks: riskFlags(s.p, snapshot.as_of, s.comp.n),
+    farm_capital_usd: TIER_CAPITAL[s.tier],
+    farm_weeks: s.tier === 'Core' ? 12 : s.tier === 'Standard' ? 10 : 8,
     farm_steps: farmSteps(s.p, s.tier, s.confidence, s.prob.probability, snapshot.as_of),
   }));
   const live = snapshot.protocols.filter((p) => !recordsNoToken(p));
   const radar: RadarData = {
-    as_of: snapshot.as_of, floor_usd: snapshot.floor_usd, model_version: 'comps-v3',
+    as_of: snapshot.as_of, floor_usd: snapshot.floor_usd, model_version: 'ensemble-v4',
     stats: {
       protocols: snapshot.protocols.length, records_token: live.length,
       records_none: snapshot.protocols.length - live.length,
@@ -528,6 +621,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       median_probability: Math.round(median(board.map((r) => r.launch_probability)) * 1000) / 1000,
     },
     calibration: cal,
+    regression: { ...regression, weight: REGRESSION_WEIGHT },
     base_rates: rates,
     validation,
     live_top: live.filter((p) => (p.mcap_usd ?? 0) > 0)

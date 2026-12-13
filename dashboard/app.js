@@ -25,21 +25,26 @@ const maxImplied = Math.max(...R.rows.map((r) => r.implied_value_usd));
 $('topMeta').innerHTML =
   `Snapshot <b>${esc(R.as_of)}</b> · DefiLlama frozen input<br>Model <b>${esc(R.model_version)}</b> · peers n=<b>${R.calibration.peer_count}</b>`;
 const S = R.stats;
+const V0 = R.validation;
 $('kpis').innerHTML = [
   [S.protocols, 'Protocols scanned', 'TVL ≥ $5M universe'],
-  [S.records_token, 'Already record a token', 'excluded from the board'],
-  [S.records_none, 'Record no token', 'before product screen'],
+  [S.records_token, 'Already record a token', `excluded · ${S.records_none} record none`],
   [S.board, 'On the launch board', `${S.watchlist} watchlist + ${S.board - S.watchlist} early`],
   [money(S.board_tvl), 'Board TVL', 'capital already parked'],
   [money(S.expected_total), 'Probability-weighted value', `of ${money(S.implied_total)} if all launched · median P ${(S.median_probability * 100).toFixed(0)}%`],
+  [Math.pow(10, V0.median_abs_log10_error).toFixed(1) + '×', 'Median error, leave-one-out', `${V0.within_2x_pct}% within 2× · comps-only ${Math.pow(10, V0.comps_only.median_abs_log10_error).toFixed(1)}×`],
 ].map(([v, k, s]) => `<div class="kpi"><div class="v">${v}</div><div class="k">${k}</div><div class="s">${s}</div></div>`).join('');
 
 $('formula').innerHTML =
-  `<code>implied = TVL × comp multiple × capture × scale × momentum × maturity × breadth</code><br>` +
-  `Comp multiple = category median <b>mcap/TVL</b> of live peers, log-shrunk to the global ` +
-  `median <b>${R.calibration.global_median}×</b> (p25 ${R.calibration.global_p25}×, p75 ${R.calibration.global_p75}×). ` +
-  `Capture discounts TVL that sits in third-party venues (curators 0.5×). ` +
-  `Momentum is bounded tanh of 7d growth; maturity rewards surviving without a token.<br>` +
+  `<code>implied = comps^0.4 × regression^0.6</code> (geometric ensemble, both fitted on the ${R.calibration.peer_count} live peers)<br>` +
+  `<b>Comps:</b> TVL × category median <b>mcap/TVL</b>, log-shrunk to the global ` +
+  `median <b>${R.calibration.global_median}×</b>, × capture (curators 0.5× — TVL in third-party venues) ` +
+  `× scale × momentum (bounded tanh of 7d growth) × maturity × breadth.<br>` +
+  `<b>Regression:</b> ${money(R.regression.anchor_usd)} × (TVL/$100M)<b>^${R.regression.beta}</b> × shrunk category factor ` +
+  `× capture/momentum/age adjustments. The slope under 1 is the peers' own verdict: ` +
+  `value grows slower than TVL, so the comps model alone overprices the largest protocols. ` +
+  `Bear–bull = implied × the ensemble's leave-one-out residual quartiles ` +
+  `(${R.validation.residual_q25_factor}× / ${R.validation.residual_q75_factor}×).<br>` +
   `<code>P(launch) = σ(category base rate − not-yet-launched discount + age + TVL + momentum + breadth)</code><br>` +
   `Base rate = share of the category already recording a token (global ${(R.base_rates.global_rate * 100).toFixed(0)}%), ` +
   `shrunk by sample size; age peaks near 2 years. It estimates a launch within ~24 months — ` +
@@ -51,10 +56,13 @@ $('validation').innerHTML =
   `<b>${Math.pow(10, V.median_abs_log10_error).toFixed(1)}×</b> (|log₁₀| ${V.median_abs_log10_error}), ` +
   `median predicted/actual <b>${V.median_ratio_pred_actual}×</b>, within 2× <b>${V.within_2x_pct}%</b>, ` +
   `within 3× <b>${V.within_3x_pct}%</b>, bear–bull range covers <b>${V.bear_bull_coverage_pct}%</b>. ` +
-  `Naive TVL×global-median baseline: median error ${Math.pow(10, V.baseline.median_abs_log10_error).toFixed(1)}×, ` +
-  `within 3× ${V.baseline.within_3x_pct}%. Among peers with real price discovery (mcap ≥ $5M, n=${V.liquid_subset.peers}) ` +
-  `the model improves to ${Math.pow(10, V.liquid_subset.median_abs_log10_error).toFixed(1)}× median error vs ` +
-  `${Math.pow(10, V.liquid_subset.baseline_median_abs_log10_error).toFixed(1)}× baseline; dust-mcap peers ` +
+  `Comps model alone: median error ${Math.pow(10, V.comps_only.median_abs_log10_error).toFixed(1)}×, ` +
+  `within 2× ${V.comps_only.within_2x_pct}%. Naive TVL×global-median baseline: ` +
+  `${Math.pow(10, V.baseline.median_abs_log10_error).toFixed(1)}×, within 3× ${V.baseline.within_3x_pct}%. ` +
+  `Among peers with real price discovery (mcap ≥ $5M, n=${V.liquid_subset.peers}) ` +
+  `the ensemble improves to ${Math.pow(10, V.liquid_subset.median_abs_log10_error).toFixed(1)}× median error vs ` +
+  `${Math.pow(10, V.liquid_subset.baseline_median_abs_log10_error).toFixed(1)}× baseline and ` +
+  `${Math.pow(10, V.comps_only.liquid_median_abs_log10_error).toFixed(1)}× comps-only; dust-mcap peers ` +
   `(worst: ${V.worst.map((w) => esc(w.name)).join(', ')}) are where it errs most. Treat implied values as order-of-magnitude.`;
 $('calibration').innerHTML =
   `<table class="cal"><thead><tr><th>Peer category</th><th>n</th><th>Median</th><th>Used</th></tr></thead><tbody>` +
@@ -93,6 +101,7 @@ function syncControls() {
 const SORTERS = {
   implied: (a, b) => a.rank - b.rank,
   expected: (a, b) => a.ev_rank - b.ev_rank,
+  ev_per_dollar: (a, b) => b.expected_value_usd / b.farm_capital_usd - a.expected_value_usd / a.farm_capital_usd || a.rank - b.rank,
   probability: (a, b) => b.launch_probability - a.launch_probability || a.rank - b.rank,
   tvl: (a, b) => b.tvl_usd - a.tvl_usd,
   growth: (a, b) => (b.change_7d ?? -999) - (a.change_7d ?? -999),
@@ -121,7 +130,7 @@ function render() {
     state.watch && 'watchlist', state.minTvl > 5 && `TVL ≥ $${state.minTvl}M`].filter(Boolean);
   $('boardTitle').textContent = active.length ? `Launch board — ${active.join(' · ')}` : 'Launch board';
   $('boardSub').textContent =
-    `${rows.length} of ${R.rows.length} pre-token protocols · sorted by ${{implied:'implied launch value',expected:'expected value (P × implied)',probability:'launch probability (estimate)',tvl:'TVL',growth:'7d growth',confidence:'confidence',age:'age without a token',value_tvl:'implied value / TVL'}[state.sort]} · click a row for the farm plan`;
+    `${rows.length} of ${R.rows.length} pre-token protocols · sorted by ${{implied:'implied launch value',expected:'expected value (P × implied)',ev_per_dollar:'expected value per farm dollar',probability:'launch probability (estimate)',tvl:'TVL',growth:'7d growth',confidence:'confidence',age:'age without a token',value_tvl:'implied value / TVL'}[state.sort]} · click a row for the farm plan`;
   $('rows').innerHTML = shown.map((r) => `
     <tr data-slug="${esc(r.slug)}" class="${r.rank <= 3 ? 'top3' : ''}${state.detail === r.slug ? ' sel' : ''}">
       <td class="num rank">${r.rank}</td>
@@ -168,8 +177,12 @@ function openDetail(slug) {
     <div class="sub">Estimated P(launch in ~24m) <b>${Math.round(r.launch_probability * 100)}%</b> — an estimate, not a promise ·
       expected value <b>${money(r.expected_value_usd)}</b> (EV rank #${r.ev_rank} of ${R.rows.length}) ·
       category base rate ${(r.base_rate * 100).toFixed(0)}% already record a token</div>
+    <div class="sub">Two models, one ensemble: comps <b>${money(r.comps_value_usd)}</b> (weight 0.4) · ` +
+      `regression <b>${money(r.regression_value_usd)}</b> (weight 0.6, category factor ${r.regression_category_factor.toFixed(2)}×)` +
+      `${Math.max(r.comps_value_usd, r.regression_value_usd) / Math.min(r.comps_value_usd, r.regression_value_usd) >= 3
+        ? ' — the models disagree by 3×+, so treat the ensemble as rough' : ''}</div>
     <div class="rangebar"><i style="left:${Math.min(98, Math.max(1, pos))}%"></i></div>
-    <div class="rangelabels"><span>Bear ${money(r.value_low_usd)}</span><span>quartile peer multiples</span><span>Bull ${money(r.value_high_usd)}</span></div>
+    <div class="rangelabels"><span>Bear ${money(r.value_low_usd)}</span><span>leave-one-out residual quartiles</span><span>Bull ${money(r.value_high_usd)}</span></div>
     <div class="facts">
       <div class="fact"><div class="k">TVL</div><div class="v">${money(r.tvl_usd)}</div></div>
       <div class="fact"><div class="k">7d change</div><div class="v">${pct(r.change_7d)}</div></div>
@@ -178,7 +191,11 @@ function openDetail(slug) {
       <div class="fact"><div class="k">Peer sample</div><div class="v">n=${r.comp_n}</div></div>
       <div class="fact"><div class="k">Listed</div><div class="v">${esc(r.listed_at || 'unknown')}</div></div>
     </div>
-    <h3>Why this value</h3>
+    <h3>Farm plan — ${r.tier} tier · $${r.farm_capital_usd} capital cap · ${r.farm_weeks} weeks</h3>
+    <ol class="steps">${r.farm_steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>
+    <p class="note">No points program or airdrop is guaranteed by this board. Verify on the
+      protocol's own channels, use one honest wallet, and size the position as money you can lose.</p>
+    <h3>Why this value (comps model factors)</h3>
     <div class="factors">
       ${factorBar('Comp multiple', f.multiple, 0.7)}
       ${factorBar('TVL capture', f.capture, 1)}
@@ -198,11 +215,7 @@ function openDetail(slug) {
       ${esc(r.category || 'uncategorised')} protocols already record a token, then discounts for
       ${esc(r.name)} not having launched yet.</p>
     <h3>Risks before you farm</h3>
-    <ul class="risks">${r.risks.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
-    <h3>Farm plan — ${r.tier} tier</h3>
-    <ol class="steps">${r.farm_steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>
-    <p class="note">No points program or airdrop is guaranteed by this board. Verify on the
-      protocol's own channels, use one honest wallet, and size the position as money you can lose.</p>`;
+    <ul class="risks">${r.risks.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>`;
   $('drawer').hidden = false;
   $('scrim').hidden = false;
   $('closeDrawer').addEventListener('click', closeDetail);

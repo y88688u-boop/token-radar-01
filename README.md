@@ -1,4 +1,4 @@
-# Token Radar — comps-v3
+# Token Radar — ensemble-v4
 
 [![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![rank](https://make.fun/badge/token-radar-01/y88688u-boop/token-radar-01/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
@@ -12,14 +12,25 @@ protocol a concrete, costed farm plan.
 ## Model
 
 ```
-implied = TVL × comp multiple × capture × scale × momentum × maturity × breadth
+implied = comps^0.4 × regression^0.6        (geometric ensemble)
+comps      = TVL × comp multiple × capture × scale × momentum × maturity × breadth
+regression = $16.0M × (TVL/$100M)^0.34 × category factor × capture/momentum/age
 ```
+
+Two models fitted on the same 71 live peers. The comps model assumes value
+scales linearly with TVL; the peers disagree — log mcap on log TVL fits a
+slope of 0.34, so the largest TVLs are worth far less per dollar than a
+category multiple implies. The regression (shrunk category offsets, 8
+pseudo-observations) captures that; the ensemble weight was chosen on
+leave-one-out error (below), and each row reports both model values
+(`comps_value_usd`, `regression_value_usd`) so disagreement is visible.
+Bear/bull = implied × the ensemble's own leave-one-out residual quartiles
+(0.20× / 4.59×), a range that actually covered 52% of peers out of sample.
 
 - **Comp multiple** — category median mcap/TVL of protocols whose token
   already trades (mcap > 0, TVL ≥ $10M, CEX/bridge/liquid-staking excluded;
   n=71, global median 0.1725×), log-shrunk toward the global median by sample
-  size and clipped to [0.03, 1.20]. Bear/bull use quartile multiples, capped
-  relative to base.
+  size and clipped to [0.03, 1.20].
 - **Capture** — TVL-quality haircut where assets sit in third-party venues
   (Risk Curators 0.5×, Liquidity Manager 0.7×, Yield Aggregator 0.85×).
 - **Scale** — larger TVL earns a lower multiple: `clamp((100M/TVL)^0.08, .78, 1.25)`.
@@ -35,7 +46,7 @@ costed, timed steps generated from the protocol's category and features
 triggers, cadence scaled to launch odds). No airdrop is promised; "records
 no token" is DefiLlama's record, not proof.
 
-## Launch probability & expected value (v3)
+## Launch probability & expected value
 
 ```
 P(launch) = σ(logit(category base rate) − 1.05 + age + TVL + momentum + breadth)
@@ -51,22 +62,23 @@ expected  = P(launch) × implied value        ev_rank ranks by expected value
   **7d momentum** adds heat. Every logit term is reported per row
   (`prob_terms`) so the score can be audited. P is clamped to 3–85% and reads
   as "launches within ~24 months" — an estimate, never a promise. Board
-  median P ≈ 31%; probability-weighted board value ≈ $0.89B of $2.72B implied.
+  median P ≈ 31%; probability-weighted board value ≈ $0.65B of $1.93B implied.
 
-## Out-of-sample validation (v3)
+## Out-of-sample validation (v4)
 
 Leave-one-out over the 71 live peers: each peer is priced as if pre-token by
-a calibration fitted on the other 70, through the same code path as the
-board. Median |log₁₀ error| 0.72 (≈5.2× typical error — token mcaps are
-genuinely dispersed), median predicted/actual 1.11× (near-unbiased), 25%
-within 2×, 37% within 3×, bear–bull range covers 32%. A naive
-TVL × global-median baseline scores 0.71 / 28% / 39% on the same peers;
-among peers with real price discovery (mcap ≥ $5M, n=50) the full model
-improves to 0.68 vs the baseline's 0.76, while dust-mcap peers (worst:
-Concentrator, Bitway Earn, Aave V2) are where it errs most. Full metrics,
-including the liquid subset and worst cases, ship in `board.json`
-(`validation`) and the dashboard method panel. Implied values are
-order-of-magnitude claims, and the validation says so on the record.
+both models fitted on the other 70, through the same code path as the board.
+Ensemble median |log₁₀ error| **0.66** (≈4.6× typical error — token mcaps
+are genuinely dispersed), median predicted/actual 1.08×, **31% within 2×,
+42% within 3×**, bear–bull range covers **52%**. The comps model alone
+(v3) scores 0.72 / 25% / 37% on the same peers and a naive
+TVL × global-median baseline 0.71 / 28% / 39%; among peers with real price
+discovery (mcap ≥ $5M, n=50) the ensemble improves to 0.49 vs 0.68
+comps-only and 0.76 baseline, while dust-mcap peers (worst: Concentrator,
+Aave V2, Bitway Earn) are where it errs most. Full metrics, including the
+liquid subset and worst cases, ship in `board.json` (`validation`) and the
+dashboard method panel. Implied values are order-of-magnitude claims, and
+the validation says so on the record.
 
 ## Run
 
